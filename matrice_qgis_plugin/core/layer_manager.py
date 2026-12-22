@@ -115,6 +115,20 @@ LAYER_SOURCES = {
         "stile": {"riempimento": "#8d6e63", "contorno": "#5d4037"},
         "solo_sorveglianza": True,
     },
+    # Stesse forme in pianta di «Disegno», con foglio e unita' (trincea/saggio) di
+    # appartenenza (migrazione 0226, v_disegno_fogli_qgis). Sola lettura.
+    "disegno_fogli": {
+        "source": "v_disegno_fogli_qgis",
+        "geometry_column": "geom",
+        "key_column": "id",
+        "display_name": "Disegno per foglio",
+        "wkb_type": Qgis.WkbType.Polygon,
+        "srid": 4326,
+        "campi_nascosti": ("id", "cantiere_id", "created_by", "origine_id", "foglio_id", "us_id"),
+        "espressione_display": "\"foglio\" || ' - ' || coalesce(\"codice\", \"tipo\")",
+        "stile": {"riempimento": "#a1887f", "contorno": "#4e342e"},
+        "solo_sorveglianza": True,
+    },
     "sezione_prospetto": {
         "source": "v_sezione_prospetto_qgis",
         "geometry_column": "geom",
@@ -276,9 +290,9 @@ LAYER_SOURCES = {
         "srid": 4326,
         "filtro_sql": "geometrytype(geom) in ('POINT', 'MULTIPOINT')",
         "solo_vpa": True,
-        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at"),
+        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at", "origine", "gna_layer"),
         "espressione_display": "\"id_sito\" || coalesce(' - ' || \"ogn\", '')",
-        "stile": {"riempimento": "#8e24aa", "contorno": "#4a148c"},
+        "stile": {"evidenze": True, "riempimento": None, "contorno": "#F2A900"},
     },
     "vpa_sito_linee": {
         "source": "v_vpa_sito_qgis",
@@ -289,9 +303,9 @@ LAYER_SOURCES = {
         "srid": 4326,
         "filtro_sql": "geometrytype(geom) in ('LINESTRING', 'MULTILINESTRING')",
         "solo_vpa": True,
-        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at"),
+        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at", "origine", "gna_layer"),
         "espressione_display": "\"id_sito\" || coalesce(' - ' || \"ogn\", '')",
-        "stile": {"riempimento": None, "contorno": "#8e24aa"},
+        "stile": {"evidenze": True, "riempimento": None, "contorno": "#F2A900"},
     },
     "vpa_sito_poligoni": {
         "source": "v_vpa_sito_qgis",
@@ -302,9 +316,17 @@ LAYER_SOURCES = {
         "srid": 4326,
         "filtro_sql": "geometrytype(geom) in ('POLYGON', 'MULTIPOLYGON')",
         "solo_vpa": True,
-        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at"),
+        "campi_nascosti": ("id", "cantiere_id", "id_progett", "created_at", "origine", "gna_layer"),
         "espressione_display": "\"id_sito\" || coalesce(' - ' || \"ogn\", '')",
-        "stile": {"riempimento": "#8e24aa", "contorno": "#4a148c"},
+        "stile": {"evidenze": True, "riempimento": None, "contorno": "#F2A900"},
+    },
+    # Tutele (vincoli) ritagliate sul MOPR: arrivano dal GeoPackage di consegna VPIA (tabella VSU_multipolygon),
+    # non da PostGIS. Sola lettura; il file si sceglie la prima volta e si ricorda per cantiere.
+    "vpa_tutele": {
+        "gpkg_tabella": "VSU_multipolygon",
+        "display_name": "VPIA - Tutele (vincoli nel MOPR)",
+        "solo_vpa": True,
+        "stile": {"evidenze": False, "riempimento": "#2B5E71", "contorno": "#2B5E71"},
     },
     "survey_ritrovamento": {
         "source": "v_survey_ritrovamento_qgis",
@@ -339,7 +361,7 @@ GRUPPO_VPA = "VPIA"
 # colonne stratigrafiche e il «Disegno» (forme chiuse US/taglio/USM disegnate
 # sul foglio di trincea/saggio). Altrove le colonne restano alla radice.
 GRUPPO_SORVEGLIANZA = "Sorveglianza archeologica"
-CHIAVI_GRUPPO_SORVEGLIANZA = ("colonna_stratigrafica", "disegno")
+CHIAVI_GRUPPO_SORVEGLIANZA = ("colonna_stratigrafica", "disegno", "disegno_fogli")
 CHIAVI_GRUPPO_VPA = ("vpa_progetto", "vpa_sito_punti", "vpa_sito_linee", "vpa_sito_poligoni")
 CHIAVI_RICOGNIZIONE_VPA = ("survey_ur", "survey_ritrovamento")
 CHIAVI_GRUPPO_PROGETTAZIONE = (
@@ -403,6 +425,8 @@ class LayerManager:
         """Nome del gruppo del pannello Livelli QGIS in cui sta `key`, o None (radice)."""
         if key in CHIAVI_GRUPPO_VPA or (key in CHIAVI_RICOGNIZIONE_VPA and self.e_vpa(cantiere_id)):
             return GRUPPO_VPA
+        if key == "vpa_tutele":
+            return GRUPPO_VPA
         if key in CHIAVI_GRUPPO_PROGETTAZIONE:
             return GRUPPO_PROGETTAZIONE
         if key in CHIAVI_GRUPPO_SORVEGLIANZA and cantiere_id in self._sorveglianza_cantieri:
@@ -416,6 +440,8 @@ class LayerManager:
     def _build_layer(self, cantiere_id, key):
         """Costruisce (senza aggiungere in mappa) il layer PostGIS per `key`."""
         opts = LAYER_SOURCES[key]
+        if opts.get("gpkg_tabella"):
+            return self._build_layer_gpkg(cantiere_id, key, opts)
         colonna_geom, srid = opts["geometry_column"], opts["srid"]
         epsg_scavo = self._epsg_scavo_by_cantiere.get(cantiere_id)
         if key == "rilievo_geometria" and epsg_scavo:
@@ -440,6 +466,39 @@ class LayerManager:
             raise RuntimeError(f"Impossibile caricare il layer '{key}' da Matrice.")
         self._applica_presentazione(layer, opts)
         self._applica_default_tecnici(layer, cantiere_id)
+        return layer
+
+    @staticmethod
+    def _gpkg_ricordato(cantiere_id):
+        import os
+        from qgis.PyQt.QtCore import QSettings
+        p = QSettings().value(f"matrice/gpkg_vpia/{cantiere_id}", "") or ""
+        return bool(p) and os.path.exists(p)
+
+    def _build_layer_gpkg(self, cantiere_id, key, opts):
+        """
+        Layer di sola lettura preso dal GeoPackage VPIA (es. VSU_multipolygon = tutele nel MOPR).
+        Il percorso del .gpkg si chiede una volta e si ricorda per cantiere (QSettings).
+        """
+        import os
+        from qgis.PyQt.QtCore import QSettings
+        from qgis.PyQt.QtWidgets import QFileDialog
+
+        impostazioni = QSettings()
+        chiave = f"matrice/gpkg_vpia/{cantiere_id}"
+        percorso = impostazioni.value(chiave, "") or ""
+        if not percorso or not os.path.exists(percorso):
+            percorso, _ = QFileDialog.getOpenFileName(
+                None, "GeoPackage VPIA con le tutele (layer VSU)", percorso, "GeoPackage (*.gpkg)")
+            if not percorso:
+                raise RuntimeError("Nessun GeoPackage scelto: le tutele non si caricano.")
+            impostazioni.setValue(chiave, percorso)
+        nome_cantiere = self._nome_by_cantiere.get(cantiere_id, cantiere_id)
+        layer = QgsVectorLayer(f"{percorso}|layername={opts['gpkg_tabella']}", f"{opts['display_name']} - {nome_cantiere}", "ogr")
+        if not layer.isValid():
+            impostazioni.remove(chiave)
+            raise RuntimeError(f"Nel GeoPackage non c'e' il layer {opts['gpkg_tabella']}: scegli il GeoPackage VPIA generato da Matrice.")
+        self._applica_stile_fisso(layer, opts["stile"])
         return layer
 
     def _applica_default_tecnici(self, layer, cantiere_id):
@@ -524,6 +583,60 @@ class LayerManager:
             self._applica_stile_fisso(layer, stile)
 
     @staticmethod
+    def _applica_stile_evidenze(layer):
+        """
+        MOSI (siti ed evidenze) con la stessa grafica della carta in Matrice:
+        strada storica (OGD «infrastruttura viaria») blu #1E6BFF, ogni altra
+        evidenza archeologica ambra #F2A900; contorno blu #1f5fbf se il sito
+        arriva dal GNA / ArcheoDB (campo `origine` = 'gna'), bianco altrimenti.
+        """
+        from qgis.core import (
+            QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol, QgsProperty,
+            QgsRuleBasedRenderer, QgsSymbolLayer,
+        )
+
+        e_strada = "lower(coalesce(\"ogd\", '')) LIKE 'infrastruttura viaria%'"
+        da_gna = "coalesce(\"origine\", '') = 'gna'"
+        blu_gna = "'#1f5fbf'"
+
+        def simbolo(colore):
+            tipo = layer.geometryType()
+            if tipo == Qgis.GeometryType.Point:
+                s = QgsMarkerSymbol.createSimple({
+                    "name": "diamond" if colore == "#1E6BFF" else "circle", "size": "3.6",
+                    "color": colore, "outline_color": "#ffffff", "outline_width": "0.5",
+                })
+                s.symbolLayer(0).setDataDefinedProperty(
+                    QgsSymbolLayer.PropertyStrokeColor,
+                    QgsProperty.fromExpression(f"CASE WHEN {da_gna} THEN {blu_gna} ELSE '#ffffff' END"))
+            elif tipo == Qgis.GeometryType.Line:
+                s = QgsLineSymbol.createSimple({"line_color": colore, "line_width": "1.1"})
+                s.symbolLayer(0).setDataDefinedProperty(
+                    QgsSymbolLayer.PropertyStrokeColor,
+                    QgsProperty.fromExpression(f"CASE WHEN {da_gna} THEN {blu_gna} ELSE '{colore}' END"))
+            else:
+                s = QgsFillSymbol.createSimple({
+                    "color": colore, "outline_color": colore, "outline_width": "1.1",
+                })
+                s.setOpacity(1.0)
+                sl = s.symbolLayer(0)
+                from qgis.PyQt.QtGui import QColor
+                riemp = QColor(colore)
+                riemp.setAlpha(38)  # ~15% come in Matrice
+                sl.setFillColor(riemp)
+                sl.setDataDefinedProperty(
+                    QgsSymbolLayer.PropertyStrokeColor,
+                    QgsProperty.fromExpression(f"CASE WHEN {da_gna} THEN {blu_gna} ELSE '{colore}' END"))
+            return s
+
+        radice = QgsRuleBasedRenderer.Rule(None)
+        radice.appendChild(QgsRuleBasedRenderer.Rule(
+            simbolo("#1E6BFF"), 0, 0, e_strada, "Strada storica"))
+        radice.appendChild(QgsRuleBasedRenderer.Rule(
+            simbolo("#F2A900"), 0, 0, f"NOT ({e_strada})", "Evidenza archeologica"))
+        layer.setRenderer(QgsRuleBasedRenderer(radice))
+
+    @staticmethod
     def _applica_stile_fisso(layer, stile):
         """
         Colori fissi della Progettazione: trincee rosse, saggi blu, carotaggi
@@ -531,6 +644,10 @@ class LayerManager:
         """
         from qgis.core import QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol, QgsSingleSymbolRenderer
         from qgis.PyQt.QtGui import QColor
+
+        if stile.get("evidenze"):
+            LayerManager._applica_stile_evidenze(layer)
+            return
 
         contorno = QColor(stile["contorno"])
         if stile["riempimento"]:
@@ -581,6 +698,9 @@ class LayerManager:
             # try/except un solo RuntimeError qui impediva anche
             # populate_layer_toggles piu' sotto in matrice_plugin.py,
             # lasciando l'intero pannello "Livelli del cantiere" vuoto.
+            if LAYER_SOURCES[key].get("gpkg_tabella") and not self._gpkg_ricordato(cantiere_id):
+                has_data[key] = False  # il file si sceglie alla prima spunta, non all'apertura
+                continue
             try:
                 layer = self._build_layer(cantiere_id, key)
             except RuntimeError:

@@ -1021,6 +1021,8 @@ class MatricePlugin:
 
     def _watch_layer_sync(self, key, layer, cantiere_id):
         """Aggancia il layer appena mostrato in mappa al percorso di sincronizzazione giusto (sezione 5)."""
+        if LAYER_SOURCES.get(key, {}).get("gpkg_tabella"):
+            return  # sola lettura dal GeoPackage: nessuna sincronizzazione
         if key in CHIAVI_GRUPPO_VPA:
             # Viste VPIA con trigger INSTEAD OF: il commit scrive gia' su Matrice,
             # nessuno storico (us_storico_modifiche non ammette le tabelle VPIA).
@@ -1069,7 +1071,13 @@ class MatricePlugin:
             return
 
         if checked:
-            layer, era_gia_visibile = self.layer_manager.show_layer(cantiere_id, key)
+            try:
+                layer, era_gia_visibile = self.layer_manager.show_layer(cantiere_id, key)
+            except RuntimeError as errore:
+                if LAYER_SOURCES.get(key, {}).get("gpkg_tabella"):
+                    self.iface.messageBar().pushWarning("Matrice", str(errore))
+                    return
+                raise
             if not era_gia_visibile:
                 self._watch_layer_sync(key, layer, cantiere_id)
                 if key == "rilievo_geometria":
